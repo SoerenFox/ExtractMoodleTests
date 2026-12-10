@@ -1,9 +1,12 @@
-from urllib.parse import urljoin
+from pathlib import Path
+import re
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
 import requests
 from bs4 import BeautifulSoup
 
 LOGIN_URL = "https://elearning.dhbw-ravensburg.de/login/index.php"
 QUIZ_URL = "https://elearning.dhbw-ravensburg.de/mod/quiz/view.php?id=424776"
+ENV_FILE = Path(__file__).with_name(".env")
 
 HEADERS = {
     "User-Agent": (
@@ -14,16 +17,38 @@ HEADERS = {
 }
 
 
-def find_startattempt_form(soup: BeautifulSoup, base_url: str) -> tuple[str | None, dict[str, str]]:
-    for form in soup.select("form"):
-        action = urljoin(base_url, form.get("action", ""))
-        if "/mod/quiz/startattempt.php" in action:
-            data = {
-                inp.get("name"): inp.get("value", "")
-                for inp in form.select("input[name]")
-            }
-            return action, data
-    return None, {}
+def load_credentials(env_path: Path) -> tuple[str, str]:
+    if not env_path.exists():
+        raise FileNotFoundError(
+            f"Credential-Datei nicht gefunden: {env_path}\n"
+            "Lege dort eine .env-Datei mit MOODLE_USERNAME=... und MOODLE_PASSWORD=... an."
+        )
+
+    creds: dict[str, str] = {}
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        creds[key] = value
+
+    username = creds.get("MOODLE_USERNAME", "")
+    password = creds.get("MOODLE_PASSWORD", "")
+    if not username or not password:
+        raise ValueError(
+            "In der .env-Datei müssen MOODLE_USERNAME und MOODLE_PASSWORD gesetzt sein."
+        )
+    return username, password
+
+
+def set_page_param(url: str, page_index: int) -> str:
+    parsed = urlparse(url)
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    query["page"] = [str(page_index)]
+    new_query = urlencode(query, doseq=True)
+    return urlunparse(parsed._replace(query=new_query))
 
 
 def parse_questions(soup: BeautifulSoup) -> list[dict]:
@@ -43,9 +68,14 @@ def parse_questions(soup: BeautifulSoup) -> list[dict]:
     return found
 
 
+def detect_total_pages(soup: BeautifulSoup) -> int | None:
+    title_txt = soup.title.string.strip() if soup.title and soup.title.string else ""
+    match = re.search(r"Seite\s+\d+\s+von\s+(\d+)", title_txt, re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
 def main() -> None:
-    username = input("DHBW-Anmeldename: ").strip()
-    password = input("Kennwort: ")
+    username, password = load_credentials(ENV_FILE)
 
     with requests.Session() as session:
         session.headers.update(HEADERS)
@@ -68,40 +98,51 @@ def main() -> None:
         view_resp.raise_for_status()
         view_soup = BeautifulSoup(view_resp.text, "html.parser")
 
-        action_url, form_data = find_startattempt_form(view_soup, view_resp.url)
+        action_url = None
+        form_data: dict[str, str] = {}
+        for form in view_soup.select("form"):
+            action = urljoin(view_resp.url, form.get("action", ""))
+            if "/mod/quiz/startattempt.php" in action:
+                action_url = action
+                form_data = {
+                    inp.get("name"): inp.get("value", "")
+                    for inp in form.select("input[name]")
+                }
+                break
+
         if not action_url:
             print("Kein startattempt.php-Formular gefunden.")
             return
 
-        attempt_resp = session.post(
+        page0_resp = session.post(
             action_url, data=form_data, timeout=20, allow_redirects=True
         )
-        attempt_resp.raise_for_status()
-        attempt_soup = BeautifulSoup(attempt_resp.text, "html.parser")
+        page0_resp.raise_for_status()
+        page0_soup = BeautifulSoup(page0_resp.text, "html.parser")
 
-        print("Aktuelle URL:", attempt_resp.url)
-        print(
-            "Seitentitel:",
-            attempt_soup.title.string.strip()
-            if attempt_soup.title and attempt_soup.title.string
-            else "Kein Titel",
-        )
+        total_pages = detect_total_pages(page0_soup)
+        print(f"Start-URL: {page0_resp.url} | Erkannte Seitenzahl: {total_pages or 'unbekannt'}")
 
-        questions = parse_questions(attempt_soup)
-        print("Anzahl Fragen auf dieser Seite:", len(questions))
-
-        for idx, q in enumerate(questions, start=1):
-            print(f"\n--- Frage {idx} ({q['id']}) ---")
-            print(q["prompt"])
+        all_q = parse_questions(page0_soup)
+        for q in all_q:
+            print(f"\n[Seite 1] {q['id']}: {q['prompt']}")
             for opt in q["options"]:
                 print(f"  * {opt}")
 
-        next_links = [
-            urljoin(attempt_resp.url, a["href"])
-            for a in attempt_soup.select("a[href]")
-            if "/mod/quiz/attempt.php" in a["href"]
-        ]
-        print("\nWeitere attempt.php-Links auf der Seite:", next_links[:5])
+        if total_pages and total_pages > 1:
+            for page_idx in range(1, total_pages):
+                next_url = set_page_param(page0_resp.url, page_idx)
+                p_resp = session.get(next_url, timeout=20, allow_redirects=True)
+                p_resp.raise_for_status()
+                p_soup = BeautifulSoup(p_resp.text, "html.parser")
+                p_questions = parse_questions(p_soup)
+                all_q.extend(p_questions)
+                for q in p_questions:
+                    print(f"\n[Seite {page_idx + 1}] {q['id']}: {q['prompt']}")
+                    for opt in q["options"]:
+                        print(f"  * {opt}")
+
+        print(f"\nGesamtfragen in Quiz 424776: {len(all_q)}")
 
 
 if __name__ == "__main__":
