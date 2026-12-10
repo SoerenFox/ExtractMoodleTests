@@ -1,172 +1,74 @@
-from dataclasses import dataclass, field
-import json
-import time
 from urllib.parse import urljoin
 import requests
 from bs4 import BeautifulSoup
 
-BASE_VIEW_URL = "https://elearning.dhbw-ravensburg.de/mod/quiz/view.php?id="
-QUIZ_IDS = range(424776, 424790)  # 424776 bis 424789 inklusive
-
-# Trage hier dein aktuelles MoodleSession-Cookie aus dem Browser ein:
-MOODLE_SESSION_COOKIE = "HIER_DEIN_MOODLESESSION_COOKIE_EINTRAGEN"
+LOGIN_URL = "https://elearning.dhbw-ravensburg.de/login/index.php"
+QUIZ_URL = "https://elearning.dhbw-ravensburg.de/mod/quiz/view.php?id=424776"
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
 }
 
-COOKIES = {
-    "MoodleSession": MOODLE_SESSION_COOKIE,
-}
 
-
-@dataclass
-class QuestionItem:
-    quiz_id: int
-    quiz_title: str
-    source_url: str
-    question_id: str
-    prompt: str
-    options: list[str] = field(default_factory=list)
-
-
-def get_soup(session: requests.Session, url: str) -> BeautifulSoup:
-    resp = session.get(url, headers=HEADERS, timeout=20)
-    resp.raise_for_status()
-    return BeautifulSoup(resp.text, "html.parser")
-
-
-def extract_questions_from_soup(
-    soup: BeautifulSoup, quiz_id: int, quiz_title: str, source_url: str
-) -> list[QuestionItem]:
-    items: list[QuestionItem] = []
-    for q_div in soup.select("div.que"):
-        q_id = q_div.get("id", "").strip()
-        q_text_el = q_div.select_one(".qtext")
-        prompt = q_text_el.get_text(" ", strip=True) if q_text_el else ""
-
-        options = []
-        for opt in q_div.select(".answer .r0, .answer .r1, .answer label"):
-            txt = opt.get_text(" ", strip=True)
-            if txt and txt not in options:
-                options.append(txt)
-
-        if prompt or options:
-            items.append(
-                QuestionItem(
-                    quiz_id=quiz_id,
-                    quiz_title=quiz_title,
-                    source_url=source_url,
-                    question_id=q_id,
-                    prompt=prompt,
-                    options=options,
-                )
-            )
-    return items
-
-
-def crawl_all_quizzes() -> list[QuestionItem]:
-    all_questions: list[QuestionItem] = []
+def main() -> None:
+    username = input("DHBW-Anmeldename: ").strip()
+    password = input("Kennwort: ")
 
     with requests.Session() as session:
-        session.cookies.update(COOKIES)
+        session.headers.update(HEADERS)
 
-        for quiz_id in QUIZ_IDS:
-            view_url = f"{BASE_VIEW_URL}{quiz_id}"
-            print(f"[Quiz {quiz_id}] Lade Übersicht: {view_url}")
+        # 1. Login-Seite laden und logintoken auslesen
+        login_page = session.get(LOGIN_URL, timeout=20)
+        login_page.raise_for_status()
+        login_soup = BeautifulSoup(login_page.text, "html.parser")
 
-            try:
-                view_soup = get_soup(session, view_url)
-            except requests.RequestException as exc:
-                print(f"  -> Fehler beim Laden von {view_url}: {exc}")
-                continue
+        token_el = login_soup.select_one("input[name='logintoken']")
+        logintoken = token_el["value"] if token_el and token_el.has_attr("value") else ""
 
-            title_el = view_soup.select_one(
-                "h1, .page-header-headings h1, .quizattemptsummary h2"
-            )
-            quiz_title = (
-                title_el.get_text(" ", strip=True) if title_el else f"Quiz {quiz_id}"
-            )
+        payload = {
+            "username": username,
+            "password": password,
+            "logintoken": logintoken,
+        }
 
-            # Falls Fragen direkt auf view.php liegen, gleich mitnehmen
-            all_questions.extend(
-                extract_questions_from_soup(view_soup, quiz_id, quiz_title, view_url)
-            )
+        # 2. Login absenden
+        post_resp = session.post(LOGIN_URL, data=payload, timeout=20, allow_redirects=True)
+        post_resp.raise_for_status()
 
-            # Links zu review.php oder attempt.php auf der Übersichtsseite suchen
-            target_urls: list[str] = []
-            for a in view_soup.select("a[href]"):
-                href = a.get("href", "")
-                if "/mod/quiz/review.php" in href or "/mod/quiz/attempt.php" in href:
-                    full_url = urljoin(view_url, href)
-                    if full_url not in target_urls:
-                        target_urls.append(full_url)
+        # Prüfen, ob noch auf der Login-Seite gelandet
+        check_soup = BeautifulSoup(post_resp.text, "html.parser")
+        still_login = bool(check_soup.select_one("input[name='password']"))
+        print("Nach Login - URL:", post_resp.url)
+        print("Noch auf Login-Seite?:", still_login)
 
-            print(f"  -> Titel: {quiz_title} | Gefundene Versuch-/Review-Links: {len(target_urls)}")
+        if still_login:
+            print("Login fehlgeschlagen (ggf. SSO/SAML-Weiterleitung nötig statt Formular-POST).")
+            return
 
-            # Alle Seiten eines Versuchs (inkl. Paginierung) abklappern
-            visited_pages: set[str] = set()
-            queue: list[str] = list(target_urls)
+        # 3. Jetzt das einzelne Quiz (424776) aufrufen
+        quiz_resp = session.get(QUIZ_URL, timeout=20, allow_redirects=True)
+        quiz_soup = BeautifulSoup(quiz_resp.text, "html.parser")
 
-            while queue:
-                page_url = queue.pop(0)
-                if page_url in visited_pages:
-                    continue
-                visited_pages.add(page_url)
+        print("Quiz Status:", quiz_resp.status_code)
+        print("Quiz Finale URL:", quiz_resp.url)
+        print(
+            "Quiz Titel:",
+            quiz_soup.title.string.strip()
+            if quiz_soup.title and quiz_soup.title.string
+            else "Kein Titel",
+        )
 
-                try:
-                    page_soup = get_soup(session, page_url)
-                except requests.RequestException as exc:
-                    print(f"     Fehler bei {page_url}: {exc}")
-                    continue
-
-                extracted = extract_questions_from_soup(
-                    page_soup, quiz_id, quiz_title, page_url
-                )
-                all_questions.extend(extracted)
-
-                for nav_a in page_soup.select(
-                    "a.mod_quiz-next-nav, .qnbutton[href], .othernav a[href]"
-                ):
-                    nav_href = nav_a.get("href")
-                    if nav_href:
-                        next_url = urljoin(page_url, nav_href)
-                        if next_url not in visited_pages and next_url not in queue:
-                            queue.append(next_url)
-
-                time.sleep(0.8)
-
-            time.sleep(0.8)
-
-    return all_questions
-
-
-def save_outputs(questions: list[QuestionItem]) -> None:
-    # 1. JSON-Export
-    with open("moodle_fragen.json", "w", encoding="utf-8") as f:
-        json.dump([q.__dict__ for q in questions], f, ensure_ascii=False, indent=2)
-
-    # 2. Gut lesbare Markdown-Übersicht
-    with open("moodle_lernuebersicht.md", "w", encoding="utf-8") as f:
-        f.write("# Moodle Lernübersicht (Quiz-IDs 424776–424789)\n\n")
-        current_quiz = None
-        counter = 0
-
-        for q in questions:
-            if q.quiz_id != current_quiz:
-                current_quiz = q.quiz_id
-                counter = 0
-                f.write(f"\n## {q.quiz_title} (ID: {q.quiz_id})\n\n")
-
-            counter += 1
-            f.write(f"### Frage {counter}\n\n")
-            f.write(f"{q.prompt}\n\n")
-            for opt in q.options:
-                f.write(f"- {opt}\n")
-            f.write("\n")
+        links = [
+            urljoin(quiz_resp.url, a["href"])
+            for a in quiz_soup.select("a[href]")
+            if "/mod/quiz/review.php" in a["href"] or "/mod/quiz/attempt.php" in a["href"]
+        ]
+        print("Gefundene Versuch-/Review-Links:", links[:5])
 
 
 if __name__ == "__main__":
-    results = crawl_all_quizzes()
-    save_outputs(results)
-    print(f"\nFertig. Insgesamt {len(results)} Frageblöcke in 'moodle_lernuebersicht.md' und 'moodle_fragen.json' gespeichert.")
+    main()
